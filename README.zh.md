@@ -21,7 +21,7 @@
 
 ## 安装与使用
 
-详细步骤请参见 [XANGI_SETUP.md](./XANGI_SETUP.md)。
+详细步骤请参见 [XANGI_SETUP.zh.md](./XANGI_SETUP.zh.md)。
 
 ```bash
 HOST_TARGET=<user>@<xangi-host> ./scripts/apply_to_host.sh

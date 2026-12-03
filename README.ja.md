@@ -21,7 +21,7 @@ M5Stack **CardputerZero** から自作 AI アシスタント基盤 **xangi** を
 
 ## 導入手順
 
-詳細は [XANGI_SETUP.md](./XANGI_SETUP.md) を参照してください。
+詳細は [XANGI_SETUP.ja.md](./XANGI_SETUP.ja.md) を参照してください。
 
 ```bash
 HOST_TARGET=<user>@<xangi-host> ./scripts/apply_to_host.sh
