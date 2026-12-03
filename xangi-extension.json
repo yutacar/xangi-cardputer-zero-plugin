@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 2,
+  "id": "xangi-cardputer-zero-plugin",
+  "displayName": "xangi-cardputer-zero-plugin",
+  "version": "0.1.0",
+  "description": "M5Stack CardputerZero 向けの軽量 HTTP/SSE ブリッジ・専用エンドポイント・preflight 最適化プラグイン",
+  "permissions": [
+    "LAN 内から CardputerZero の HTTP/SSE リクエストを受信してローカル xangi Web API へ中継",
+    "CardputerZero 向けにセッション履歴を末尾トリム・メタデータ除去して軽量返却"
+  ],
+  "entrypoint": "bin/xangi-cardputer-extension",
+  "runtime": {
+    "kind": "managed-http"
+  },
+  "setup": {
+    "instructions": "XANGI_SETUP.md"
+  },
+  "capabilities": [
+    {
+      "id": "device.cardputer",
+      "protocol": "http",
+      "healthPath": "/health"
+    }
+  ]
+}
