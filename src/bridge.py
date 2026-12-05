@@ -30,7 +30,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-MAX_BODY_BYTES = 64 * 1024
+MAX_BODY_BYTES = int(os.environ.get("CPZ_BRIDGE_MAX_BODY_BYTES", str(2 * 1024 * 1024)))
 
 
 def load_dotenv(path: Path) -> None:
