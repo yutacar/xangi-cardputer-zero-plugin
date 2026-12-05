@@ -17,10 +17,13 @@
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import json
 import os
 import re
 import sys
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -53,6 +56,121 @@ HOST = os.environ.get("CPZ_BRIDGE_HOST", "0.0.0.0").strip()
 PORT = int(os.environ.get("CPZ_BRIDGE_PORT", "8795"))
 TOKEN = os.environ.get("CPZ_BRIDGE_TOKEN", "").strip()
 XANGI_BASE_URL = os.environ.get("XANGI_BASE_URL", "http://127.0.0.1:18888").strip().rstrip("/")
+DEVICES_REGISTRY_PATH = Path(
+    os.environ.get("CPZ_DEVICES_REGISTRY", str(Path.home() / ".config" / "xangi-cpz-devices.json"))
+)
+LEGACY_SENSOR_ENV_PATH = Path(
+    os.environ.get("CPZ_SENSOR_ENV_PATH", str(Path.home() / ".config" / "xangi-cpz-sensor.env"))
+)
+_SAFE_TOKEN_RE = re.compile(r"[^a-zA-Z0-9._-]")
+
+
+class DeviceRegistry:
+    """複数台 CardputerZero の端末 ID と最新 IP をスレッドセーフに自動追跡・永続化する。"""
+
+    def __init__(self, registry_path: Path, legacy_env_path: Path) -> None:
+        self.registry_path = registry_path
+        self.legacy_env_path = legacy_env_path
+        self._lock = threading.Lock()
+        self._data: dict = {"default_device": "", "devices": {}}
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            if self.registry_path.is_file():
+                loaded = json.loads(self.registry_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and isinstance(loaded.get("devices"), dict):
+                    self._data = {
+                        "default_device": str(loaded.get("default_device") or ""),
+                        "devices": dict(loaded["devices"]),
+                    }
+        except (OSError, ValueError):
+            pass
+
+    @staticmethod
+    def _sanitize_token(raw: str, fallback: str) -> str:
+        cleaned = _SAFE_TOKEN_RE.sub("", (raw or "").strip())[:32]
+        return cleaned or fallback
+
+    @staticmethod
+    def _normalize_remote_ip(raw_ip: str) -> str | None:
+        try:
+            ip_obj = ipaddress.ip_address(raw_ip.strip())
+        except ValueError:
+            return None
+        if ip_obj.is_loopback or ip_obj.is_unspecified:
+            return None
+        return str(ip_obj)
+
+    def _save_atomic(self) -> None:
+        self.registry_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self.registry_path.with_suffix(".tmp")
+        tmp_path.write_text(json.dumps(self._data, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_path, self.registry_path)
+
+        default_id = self._data.get("default_device", "")
+        default_entry = self._data.get("devices", {}).get(default_id)
+        if isinstance(default_entry, dict) and default_entry.get("ssh_target"):
+            self.legacy_env_path.parent.mkdir(parents=True, exist_ok=True)
+            env_tmp = self.legacy_env_path.with_suffix(".tmp")
+            env_tmp.write_text(
+                f"CPZ_SSH_TARGET={default_entry['ssh_target']}\nCPZ_DEVICE_ID={default_id}\n",
+                encoding="utf-8",
+            )
+            try:
+                os.chmod(env_tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(env_tmp, self.legacy_env_path)
+
+    def record(self, device_id: str, client_ip: str, ssh_user: str = "pi") -> bool:
+        """CardputerZero からのアクセス元 IP を記録し、変更時のみディスクへ永続化する。"""
+        ip_str = self._normalize_remote_ip(client_ip)
+        if not ip_str:
+            return False
+        norm_id = self._sanitize_token(device_id, "default")
+        norm_user = self._sanitize_token(ssh_user, "pi")
+        ssh_target = f"{norm_user}@{ip_str}"
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+        with self._lock:
+            devices = self._data.setdefault("devices", {})
+            prev = devices.get(norm_id)
+            changed = (
+                prev is None
+                or prev.get("ip") != ip_str
+                or prev.get("ssh_user") != norm_user
+                or self._data.get("default_device") != norm_id
+            )
+            devices[norm_id] = {
+                "device_id": norm_id,
+                "ip": ip_str,
+                "ssh_user": norm_user,
+                "ssh_target": ssh_target,
+                "last_seen": now_iso,
+            }
+            self._data["default_device"] = norm_id
+            if changed:
+                try:
+                    self._save_atomic()
+                except OSError as exc:
+                    sys.stderr.write(f"[cpz-bridge] device registry save error: {exc}\n")
+            return changed
+
+    def snapshot(self) -> dict:
+        """登録済み全デバイスのスナップショットを返す。"""
+        with self._lock:
+            return {
+                "default_device": self._data.get("default_device", ""),
+                "devices": dict(self._data.get("devices", {})),
+            }
+
+
+DEVICE_REGISTRY = DeviceRegistry(DEVICES_REGISTRY_PATH, LEGACY_SENSOR_ENV_PATH)
 
 _HOOK_BLOCK_RE = re.compile(
     r"\[USER PROMPT HOOK CONTEXT:[^\]]*\].*?\[END USER PROMPT HOOK CONTEXT:[^\]]*\]",
@@ -312,12 +430,26 @@ class BridgeHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._send_json(502, {"error": f"xangi upstream error: {exc}"})
 
+    def _record_client_device(self) -> None:
+        """認証済み CardputerZero リクエストの端末 ID と接続元 IP を自動追跡する。"""
+        device_id = self.headers.get("X-CPZ-Device-Id", "")
+        ssh_user = self.headers.get("X-CPZ-Device-User", "pi")
+        client_ip = self.client_address[0] if self.client_address else ""
+        if DEVICE_REGISTRY.record(device_id=device_id, client_ip=client_ip, ssh_user=ssh_user):
+            sys.stderr.write(
+                f"[cpz-bridge] device updated: id={device_id or 'default'} ip={client_ip} user={ssh_user}\n"
+            )
+
     def do_GET(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0].rstrip("/")
         if path in ("", "/", "/health"):
             self._send_json(200, {"ok": True, "xangi": XANGI_BASE_URL})
             return
         if not self._authorized():
+            return
+        self._record_client_device()
+        if path == "/api/cardputer/devices":
+            self._send_json(200, DEVICE_REGISTRY.snapshot())
             return
         if path.startswith("/api/"):
             self._proxy_to_xangi("GET")
@@ -327,6 +459,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         if not self._authorized():
             return
+        self._record_client_device()
         body = self._read_body()
         if body is None:
             return
@@ -339,6 +472,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def do_PATCH(self) -> None:  # noqa: N802
         if not self._authorized():
             return
+        self._record_client_device()
         body = self._read_body()
         if body is None:
             return
